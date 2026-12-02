@@ -41,6 +41,19 @@
 | `dwd_guide_eval_sample_di`（`GUIDE_EVAL_TABLE`） | `eval_task_id` | 讲解内容评价样本：`record_json` 是完整样本（poi + kb_entry + guide_clip + eval_result + source），其余列为筛选冗余（城市、结论、总分、是否需复核…） |
 | `dwd_guide_narration_sample_di`（`GUIDE_NARR_TABLE`） | `request_id` | 个性化讲解样本：`record_json` 是完整样本（请求 + reference_narration + source） |
 
+### 4b. AI 标注（工具自建，`ai_label.py`；四张表用 `label_task_id` 关联）
+
+| 表 | 主键 | 内容 |
+|---|---|---|
+| `dwd_img_label_task_di`（`IMG_LABEL_TASK_TABLE`） | `label_task_id` | 景点图像识别：一张图一次标注一行（图片、来源景区、标注结果、与来源是否一致、推理描述、预检、质检、模型、原始输出） |
+| `dwd_img_label_candidate_di`（`IMG_LABEL_CAND_TABLE`） | `label_task_id` + `candidate_no` | 3 个候选：来源 / 干扰项、怎么挑的、模型判定（选中 / 排除 / 无法区分 / 不符）和理由 |
+| `dwd_img_label_feature_di`（`IMG_LABEL_FEATURE_TABLE`） | `label_task_id` + `feature_seq` | 图特征（类型 + 描述） |
+| `dwd_img_label_reason_step_di`（`IMG_LABEL_STEP_TABLE`） | `label_task_id` + `step_no` | 推理链：主体形态 → 材质结构 → 环境光线 → 逐一排除 → 结论 |
+
+- `dwd_img_label_task_di.record_id` = 交付图片的 `record_id`（`ods_prd_poi_image_di` / `scenic_poi_image`）；`scenic_id` 是图片来源景区，候选表的 `scenic_id` 对客户景区表。
+- 导出（`GET /api/label/export?fmt=…`，筛选同「AI 标注」页）：`full_jsonl` / `full_json` 四张表拼好的完整结构；`sft_jsonl` 微调样本（只出 `model_called = 1 AND needs_review = 0`）；
+  `csv_task` / `csv_candidate` / `csv_feature` / `csv_step` 各表原样（明细表按任务表的筛选条件 JOIN）。
+
 ### 5. 设置
 
 | 表 | 主键 | 内容 |

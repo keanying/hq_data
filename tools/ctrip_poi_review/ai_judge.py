@@ -180,14 +180,16 @@ def _post(url, key, body, timeout):
         return r.read().decode("utf-8", "replace"), _rid(r.headers)
 
 
-def call(cfg, text):
+def call(cfg, text, images=None):
     """返回 (文字结果, 用时秒, 附加信息 {request_id, usage, note})；失败抛 AIError（带 HTTP 状态码、request id、原始返回片段）。
-    非流式（stream: false），默认关闭深度思考（thinking: disabled）；模型不认 thinking 参数时自动去掉重试一次。"""
+    非流式（stream: false），默认关闭深度思考（thinking: disabled）；模型不认 thinking 参数时自动去掉重试一次。
+    images：图片链接或 data:image/...;base64,... 列表，放在文字前面（需要支持图片输入的模型）。"""
     if not cfg.get("ai_api_key"):
         raise AIError("没有配置 API Key（设置页填写，或设置环境变量 ARK_API_KEY）")
+    content = [dict(type="input_image", image_url=u) for u in (images or [])] + [dict(type="input_text", text=text)]
     body = dict(model=cfg["ai_model"], stream=False,
                 thinking=dict(type="enabled" if cfg.get("ai_thinking") else "disabled"),
-                input=[dict(role="user", content=[dict(type="input_text", text=text)])])
+                input=[dict(role="user", content=content)])
     if cfg.get("ai_web_search"):
         body["tools"] = [dict(type="web_search", max_keyword=int(cfg.get("ai_max_keyword") or 3))]
     url = cfg["ai_base_url"] + "/responses"

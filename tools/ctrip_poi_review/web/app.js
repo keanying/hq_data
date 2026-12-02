@@ -1724,6 +1724,326 @@
     </div>`;
   }
 
+  // ------------------------------------------------------------ AI 标注
+  // 按《文旅标注核心任务与 AI 模型标注用例》让模型代替标注员打标签，输出带推理链的训练数据；结果在 MySQL 的四张表里，这里拼起来看
+  const LB_TASKS = [['img', 'IMG 景点图像识别', true], ['cs', 'CS 智能客服', false], ['ge', 'GE 讲解内容评价', false], ['sen', 'SEN 评价情感', false], ['nar', 'NAR 个性化讲解', false]];
+  const LB_RESULT = { match: ['选中', 'green'], unsure: ['无法判断', 'amber'], mismatch: ['错配', 'orange'], invalid: ['无效', 'grey'] };
+  const LB_DEC = { 选中: 'green', 排除: 'red', 无法区分: 'amber', 不符: 'grey' };
+  const LB_KEYS = ['city', 'scenic', 'result', 'consistent', 'review', 'gen_date', 'sid'];
+  const LB_DEF = { file: '', city: '', scenic: '', per_poi: 5, variants: 1, limit: 20, workers: 3, retry: 1, seed: 7, ai_model: '' };
+  const lbExportUrl = (f, fmt) => `/api/label/export?${qs({ ...f, fmt })}`;
+  const lbResultTag = (r) => { const [t, c] = LB_RESULT[r.label_result_type || r.result_type] || ['—', 'grey']; return html`<${Tag} size="small" color=${c}>${t}<//>`; };
+  const lbConsist = (v) => (v == null ? html`<span className="muted sm">—</span>` : v ? html`<span className="lb-ok sm">与来源一致</span>` : html`<span className="lb-bad sm">与来源不一致</span>`);
+
+  function LbExportMenu({ f, label, theme, formats, disabled }) {
+    return html`<${Dropdown} trigger="click" position="bottomRight" disabled=${disabled} render=${html`<${Dropdown.Menu}>
+        <${Dropdown.Title}>完整结构 = 四张表按 label_task_id 拼好<//>
+        ${Object.entries(formats || {}).map(([k, t]) => html`<${Dropdown.Item} key=${k} onClick=${() => { window.location.href = lbExportUrl(f, k); }}>${t}${k === 'sft_jsonl' ? html` <span className="muted sm">只出质检通过的</span>` : ''}<//>`)}<//>`}>
+      <${Button} theme=${theme || 'light'} disabled=${disabled} icon=${html`<${Ic.IconDownload} />`}>${label}<//>
+    <//>`;
+  }
+
+  /** 一条标注：图片 | 3 个候选（选中 / 排除 + 理由）| 图特征 | 推理链；下面是完整结构 / 微调样本 / 四张表 / 模型原始输出 */
+  function LbView({ d }) {
+    const rec = d.record, lb = rec.label, q = rec.quality;
+    const [big, setBig] = useState(false);
+    return html`<div className="lb-view">
+      <div className="lb-top">
+        <div className="lb-img">
+          <img src=${rec.image.image_url} referrerpolicy="no-referrer" onClick=${() => setBig(true)} alt="" />
+          <div className="muted sm" style=${{ marginTop: 6, lineHeight: 1.6 }}>来源：<b style=${{ color: 'var(--ink)' }}>${rec.image.scenic_name}</b>${rec.image.poi_name && rec.image.poi_name !== rec.image.scenic_name ? ` · POI ${rec.image.poi_name}` : ''}
+            <br />${[rec.image.province, rec.image.city, rec.image.district].filter(Boolean).join(' ')} · ${rec.image.image_width || '?'}×${rec.image.image_height || '?'}
+            <br /><span className="num">${rec.image.record_id}</span> · <a href=${rec.image.image_url} target="_blank" rel="noreferrer">原图</a></div>
+        </div>
+        <div className="lb-right">
+          <div className="lb-res">
+            <span className="muted sm">标注结果</span> ${lbResultTag(lb)} <b style=${{ fontSize: 16 }}>${lb.result}</b>
+            ${lb.result_type === 'match' ? lbConsist(lb.is_consistent) : ''}
+            ${lb.confidence != null ? html`<span className="muted sm">置信度 ${lb.confidence}</span>` : ''}
+            ${lb.boundary && lb.boundary !== '无' ? html`<${Tag} size="small">${lb.boundary}<//>` : ''}
+            <span className="grow"></span>
+            <${Tag} size="small" color=${q.needs_review ? 'amber' : 'green'}>${q.needs_review ? '需复核' : '质检通过'}<//>
+          </div>
+          ${q.check_flags.length ? html`<div className="lb-flags">${q.check_flags.map((x, i) => html`<div key=${i}>· ${x}</div>`)}</div>` : ''}
+          <h4>① 三个候选 <span className="muted sm">来源 / 干扰项不给模型看，模型盲选</span></h4>
+          <div className="lb-cands">${rec.candidates.map((c) => html`<div key=${c.no} className=${'lb-cand' + (c.decision === '选中' ? ' on' : '')}>
+            <div className="h"><b className="no">${c.no}</b><b className="ell">${c.scenic_name}</b>
+              <${Tag} size="small" color=${LB_DEC[c.decision] || 'grey'}>${c.decision || '—'}<//></div>
+            <div className="m sm">${[c.city, [c.main_type, c.sub_type].filter(Boolean).join('·'), c.grade].filter(Boolean).join(' · ')}</div>
+            <div className="m sm"><${Tag} size="small" color=${c.role === '来源' ? 'violet' : 'white'}>${c.role}<//> <span className="muted">${c.role === '来源' ? '' : c.pick_rule}</span></div>
+            <div className="r">${c.reason || '—'}</div>
+          </div>`)}</div>
+          <h4>② 图特征 <span className="muted sm">${rec.features.length} 条</span></h4>
+          ${rec.features.length ? html`<div className="lb-feats">${rec.features.map((f) => html`<div key=${f.seq}><${Tag} size="small" color="blue">${f.type}<//><span>${f.desc}</span></div>`)}</div>` : html`<div className="muted sm">—</div>`}
+        </div>
+      </div>
+      <h4>③ 推理链 <span className="muted sm">主体形态 → 材质结构 → 环境光线 → 逐一排除 → 结论</span></h4>
+      ${rec.reasoning.steps.length ? html`<ol className="lb-steps">${rec.reasoning.steps.map((s) => html`<li key=${s.no}><b>${s.step}</b><span>${s.text}</span></li>`)}</ol>` : ''}
+      <div className="lb-text"><span className="muted sm">推理描述（${rec.reasoning.char_count || 0} 字）</span><div>${rec.reasoning.text || '—'}</div></div>
+      <${Tabs} type="line" size="small" defaultActiveKey="json" style=${{ marginTop: 8 }}>
+        <${TabPane} tab="完整结构" itemKey="json"><pre className="log lb-pre">${JSON.stringify(rec, null, 2)}</pre><//>
+        <${TabPane} tab="微调样本" itemKey="sft">${d.sft ? html`<pre className="log lb-pre">${JSON.stringify(d.sft, null, 2)}</pre>`
+          : html`<div className="muted" style=${{ padding: 12 }}>预检判无效、没调模型的不出微调样本</div>`}<//>
+        <${TabPane} tab="四张表" itemKey="tables"><div className="lb-tables">${Object.entries(d.tables).map(([t, rows]) => html`<div key=${t}>
+          <div className="t"><b className="num">${t}</b> <span className="muted sm">${rows.length} 行</span></div>
+          <div className="lb-tw"><table><thead><tr>${Object.keys(rows[0] || {}).map((k) => html`<th key=${k}>${k}</th>`)}</tr></thead>
+            <tbody>${rows.map((r, i) => html`<tr key=${i}>${Object.values(r).map((v, j) => html`<td key=${j} title=${v == null ? '' : String(v)}>${v == null ? '' : String(v)}</td>`)}</tr>`)}</tbody></table></div>
+        </div>`)}</div><//>
+        <${TabPane} tab="模型原始输出" itemKey="raw"><pre className="log lb-pre">${d.model_raw || '—'}</pre><//>
+      <//>
+      ${big && html`<${ImagePreview} src=${rec.image.image_url} visible=${big} onVisibleChange=${setBig} />`}
+    </div>`;
+  }
+
+  function LbItemSheet({ row, pos, onClose, onPrev, onNext }) {
+    const [d, setD] = useState(null);
+    const [err, setErr] = useState(null);
+    useEffect(() => { setD(null); setErr(null); if (row) api(`/api/label/item?${qs({ id: row.id })}`).then(setD).catch((e) => setErr(e.message)); }, [row && row.id]);
+    useEffect(() => {
+      if (!row) return undefined;
+      const f = (e) => {
+        if (/^(INPUT|TEXTAREA|SELECT)$/.test((e.target && e.target.tagName) || '')) return;
+        if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') { e.preventDefault(); onPrev(); }
+        if (e.key === 'ArrowDown' || e.key === 'ArrowRight') { e.preventDefault(); onNext(); }
+      };
+      window.addEventListener('keydown', f);
+      return () => window.removeEventListener('keydown', f);
+    });
+    const copy = async (o) => { try { await navigator.clipboard.writeText(JSON.stringify(o, null, 2)); Toast.success('已复制'); } catch (e) { Toast.error('浏览器不让复制'); } };
+    return html`<${SideSheet} visible=${!!row} onCancel=${onClose} closeOnEsc width=${1040}
+      title=${row ? html`<span>${row.scenic_name || '—'} <span className="muted sm num" style=${{ fontWeight: 400, marginLeft: 6 }}>${row.id}</span></span>` : ''}
+      footer=${row && html`<div className="td-foot">
+        <${Button} icon=${html`<${Ic.IconChevronUp} />`} onClick=${onPrev} disabled=${!pos || pos.i <= 0}>上一条<//>
+        <${Button} icon=${html`<${Ic.IconChevronDown} />`} onClick=${onNext} disabled=${!pos || (pos.i >= pos.n - 1 && !pos.more)}>下一条<//>
+        <span className="muted sm">${pos ? `第 ${fmt(pos.i + 1)} / ${fmt(pos.total)} 条 · ↑↓ 翻页` : ''}</span>
+        <span className="grow"></span>
+        <${Button} icon=${html`<${Ic.IconCopy} />`} onClick=${() => copy(d.record)} disabled=${!d}>复制完整结构<//>
+        <${Button} theme="solid" icon=${html`<${Ic.IconCopy} />`} onClick=${() => copy(d.sft)} disabled=${!d || !d.sft}>复制微调样本<//>
+      </div>`}>
+      ${err ? html`<${Banner} type="danger" closeIcon=${null} description=${err} />` : !d ? html`<div style=${{ padding: 40, textAlign: 'center' }}><${Spin} /></div>` : html`<${LbView} d=${d} />`}
+    <//>`;
+  }
+
+  /** 处理记录里的一条：候选 → 每次发给模型的提示词 / 原始返回（质检没过会带着问题重写）→ 结果 */
+  function LbRunSheet({ jobId, n, onClose }) {
+    const [d, setD] = useState(null);
+    useEffect(() => { setD(null); if (n) api(`/api/label/run_item/${jobId}/${n}`).then(setD).catch((e) => setD({ error: e.message })); }, [jobId, n]);
+    const ex = (d && d.exchange) || {};
+    return html`<${SideSheet} visible=${!!n} onCancel=${onClose} closeOnEsc width=${1100} title=${d && d.img ? `数据交换 · ${d.img.scenic_name} · ${d.img.image_id}` : '数据交换'}>
+      ${!d ? html`<${Spin} />` : html`<div className="xchg">
+        <div className="col">
+          <h4>① 图片与候选</h4>
+          ${d.img && html`<img className="lb-thumb-l" src=${d.img.image_url} referrerpolicy="no-referrer" alt="" />`}
+          ${(ex.candidates || []).map((c) => html`<div key=${c.no} className="sm" style=${{ marginTop: 4 }}><b>${c.no}.</b> ${c.scenic_name} <span className="muted">${c.role}${c.role === '来源' ? '' : ' · ' + c.pick_rule}</span></div>`)}
+        </div>
+        <div className="col">
+          ${(ex.calls || []).length ? ex.calls.map((c, i) => html`<div key=${i}>
+            <h4>② 第 ${i + 1} 次发给模型 ${i ? html`<span className="muted">（按质检问题重写）</span>` : ''}</h4>
+            <pre className="log" style=${{ maxHeight: 240 }}>${c.prompt}</pre>
+            <h4>③ 模型返回 <span className="muted">${c.elapsed != null ? `用时 ${c.elapsed} 秒` : ''}${c.request_id ? ` · request_id ${c.request_id}` : ''}</span></h4>
+            <pre className="log" style=${{ maxHeight: 220 }}>${c.raw}</pre></div>`) : html`<div className="muted">${d.kind === 'invalid' ? '预检判无效，没有调用模型' : '没有调用记录'}</div>`}
+        </div>
+        <div className="col">
+          <h4>④ 结果</h4>
+          ${d.record ? html`<div className="kv sm"><span>标注结果</span><div>${lbResultTag(d.record.label)} ${d.record.label.result}</div>
+            <span>与来源</span><div>${lbConsist(d.record.label.is_consistent)}</div>
+            <span>质检</span><div>${d.record.quality.needs_review ? d.record.quality.check_flags.join('；') : '通过'}</div>
+            <span>推理描述</span><div>${d.record.reasoning.text}</div></div>
+            <div style=${{ marginTop: 10 }}><a onClick=${() => { onClose(); go('label', { sid: d.record.label_task_id }); }}>在标注结果里打开</a></div>`
+            : html`<${Banner} type="danger" closeIcon=${null} description=${d.error || '没有结果'} />`}
+        </div>
+      </div>`}
+    <//>`;
+  }
+
+  function LbRun({ meta, cities, onDone }) {
+    const [p, setP] = useState(LB_DEF);
+    useEffect(() => { if (meta && meta.params) setP((o) => ({ ...o, ...meta.params })); }, [meta && JSON.stringify(meta.params)]); // eslint-disable-line
+    const set = (k) => (v) => setP((o) => ({ ...o, [k]: v }));
+    const [pv, setPv] = useState(null);
+    const [busy, setBusy] = useState(false);
+    const [jobId, setJobId] = useState(0);
+    const [cur, setCur] = useState(0);
+    const [st, refresh] = usePoll(() => api(`/api/label/state${jobId ? `?job_id=${jobId}` : ''}`), 1500, [jobId]);
+    const job = st && st.job, stats = (job && job.stats) || {};
+    const running = job && ['queued', 'running'].includes(job.status);
+    useEffect(() => { if (job && !running) onDone(); }, [job && job.id, job && job.status]); // eslint-disable-line
+    const doPreview = async () => { setBusy(true); try { setPv(await post('/api/label/preview', p)); } catch (e) { Toast.error(e.message); } setBusy(false); };
+    const start = async () => { try { const j = await post('/api/label/start', p); setJobId(j.id); Toast.success(`已开始 #${j.id}`); refresh(); } catch (e) { Toast.error(e.message); } };
+    const stop = async () => { try { await post('/api/label/stop', { job_id: job && job.id }); Toast.info('正在停止…'); refresh(); } catch (e) { Toast.error(e.message); } };
+    const elapsed = job && job.started ? Math.max(0, Math.round(((job.finished ? new Date(job.finished.replace(' ', 'T')) : new Date()) - new Date(job.started.replace(' ', 'T'))) / 1000)) : 0;
+    const cols = [
+      { title: '#', dataIndex: 'n', width: 50, render: (v) => html`<span className="num muted">${v}</span>` },
+      { title: '图片', dataIndex: 'image_url', width: 74, render: (v) => html`<img className="lb-thumb" src=${v} referrerpolicy="no-referrer" loading="lazy" alt="" />` },
+      { title: '来源景区', dataIndex: 'scenic_name', render: (v, r) => html`<div className="cell-2"><div className="t ell">${v || '—'}</div><div className="d ell">${r.poi_name || ''}</div></div>` },
+      { title: '结果', dataIndex: 'result', width: 200, render: (v, r) => (r.kind === 'fail' ? html`<${Tag} size="small" color="red">失败<//>`
+        : html`<div className="cell-2"><div className="ell">${lbResultTag(r)} ${r.result_type === 'match' ? v : ''}</div><div className="d">${lbConsist(r.consistent)}</div></div>`) },
+      { title: '说明', dataIndex: 'flags', render: (v, r) => html`<div className="ell sm" style=${{ color: r.error ? '#c62828' : r.needs_review ? '#9a5b00' : undefined }} title=${r.error || v.join('；')}>${r.error || v.join('；') || (r.calls > 1 ? `重写 ${r.calls - 1} 次后通过` : '—')}</div>` },
+      { title: '用时', dataIndex: 'elapsed', width: 60, align: 'right', render: (v) => html`<span className="num sm">${v != null ? v + 's' : ''}</span>` },
+    ];
+    const box = useRef(null); const h = useHeight(box);
+    return html`<div className="page">
+      <div className="row2 even" style=${{ flex: 'none' }}>
+        <${Card} title="AI 标注 · 景点图像识别" help="每张图配 3 个候选：图片来源景区 + 2 个外观相近的干扰项（同子类型 / 子类型相近 / 同主类型 / 名称同类，优先 4A/5A、不同城市），顺序打乱，模型不知道哪个是来源。模型先描述图中可验证的视觉特征，再按「主体形态 → 材质结构 → 环境光线 → 逐一排除 → 结论」推理，点名排除另外两个并给理由。程序按 T1 规则检查（80~200 字、至少 2 个可验证特征、不得用图外知识 / 无依据断言、无法判断要写信息不足），没过的带着问题重写；仍没过、或选了干扰项的标需复核。链接失效、纯色图、过小的图不调模型，直接标无效。">
+          <div className="form">
+            <${Field} label="图片来源">
+              <${Select} value=${p.file} onChange=${set('file')} style=${{ width: 280 }}
+                optionList=${[{ value: '', label: 'MySQL 交付图片（已审核景区）' }, ...((meta && meta.files) || []).map((f) => ({ value: f, label: `交付文件 ${f}` }))]} />
+              <${CitySelect} value=${p.city} onChange=${set('city')} cities=${cities} style=${{ width: 130 }} />
+              <${Input} value=${p.scenic} onChange=${set('scenic')} placeholder="景区ID 或名称，逗号分隔（空 = 全部）" style=${{ flex: 1, minWidth: 160 }} showClear />
+            <//>
+            <${Field} label="数量">
+              <span className="lbl">每个 POI 最多</span><${InputNumber} hideButtons value=${p.per_poi} onChange=${set('per_poi')} min=${0} style=${{ width: 80 }} suffix="张" />
+              <span className="lbl">每张</span><${InputNumber} hideButtons value=${p.variants} onChange=${set('variants')} min=${1} max=${10} style=${{ width: 76 }} suffix="版" />
+              <span className="lbl">本次最多</span><${InputNumber} hideButtons value=${p.limit} onChange=${set('limit')} min=${0} style=${{ width: 100 }} suffix="条" />
+              <span className="lbl">并发</span><${InputNumber} hideButtons value=${p.workers} onChange=${set('workers')} min=${1} max=${64} style=${{ width: 70 }} />
+              <${Tooltip} content="每版换一组干扰项；本次最多填 0 = 全部；每个 POI 最多填 0 = 不限。先每个 POI 各标 1 张，再各标第 2 张……，中途停下覆盖面也最广；再次开始接着标，不重复。"><span className="help"><${Ic.IconInfoCircle} /></span><//>
+            <//>
+            <${Field} label="调用模型">
+              <${Input} value=${p.ai_model} onChange=${set('ai_model')} placeholder=${meta ? `需支持图片输入；空 = 设置页的 ${meta.default_model || ''}` : '模型 ID / 接入点 ID'} style=${{ flex: 1, minWidth: 180 }} showClear />
+              <span className="lbl">质检没过重写</span><${InputNumber} hideButtons value=${p.retry} onChange=${set('retry')} min=${0} max=${3} style=${{ width: 70 }} suffix="次" />
+            <//>
+            <${Field} label="">
+              ${meta && !meta.has_key ? html`<span className="lb-bad sm">还没有方舟 API Key：先到「设置 → AI 判断」填写</span>` : html`<span className="muted sm">不联网；结果写 MySQL 四张表</span>`}
+              <span style=${{ flex: 1 }}></span>
+              <${Button} onClick=${doPreview} loading=${busy} icon=${html`<${Ic.IconSearch} />`}>预估（不调模型）<//>
+              ${running ? html`<${Button} type="danger" theme="solid" icon=${html`<${Ic.IconStop} />`} onClick=${stop} disabled=${job.cancel}>停止<//>`
+                : html`<${Button} theme="solid" icon=${html`<${Ic.IconPlay} />`} onClick=${start}>开始标注<//>`}
+            <//>
+          </div>
+        <//>
+        <${Card} title=${job ? `#${job.id} ${job.type_name}` : '进度'} extra=${job && jobTag(job.status)} bodyClass="scroll">
+          ${job ? html`<div>
+            <div style=${{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              <${Progress} percent=${job.total ? pct(job.done, job.total) : 0} showInfo=${false} style=${{ flex: 1, margin: 0, height: 10 }} stroke="#6c4dff" />
+              <b className="num">${fmt(job.done)} / ${fmt(job.total)}</b>
+            </div>
+            <div className="cs-stats">
+              <span><em>选中</em><b>${fmt(stats.match || 0)}</b></span><span><em>与来源一致</em><b>${fmt(stats.consistent || 0)}</b></span>
+              <span className="warn"><em>不一致</em><b>${fmt(stats.inconsistent || 0)}</b></span><span><em>无法判断</em><b>${fmt(stats.unsure || 0)}</b></span>
+              <span><em>错配</em><b>${fmt(stats.mismatch || 0)}</b></span><span><em>预检无效</em><b>${fmt(stats.invalid || 0)}</b></span>
+              <span className="warn"><em>需复核</em><b>${fmt(stats.review || 0)}</b></span><span className="bad"><em>失败</em><b>${fmt(stats.fail || 0)}</b></span>
+              <span><em>用时</em><b>${elapsed}s</b></span>
+            </div>
+            ${job.error && html`<${Banner} type="danger" closeIcon=${null} description=${job.error} style=${{ marginTop: 8 }} />`}
+          </div>` : html`<div className="muted">还没有任务。先「预估」看看有多少图，再「开始标注」；建议先 20 条试跑，看需复核比例。</div>`}
+          ${pv && html`<div className="cs-pv"><div className="hd2">预估：<b>${fmt(pv.images)}</b> 张图（${fmt(pv.pois)} 个 POI、${fmt(pv.scenics)} 个景区），
+            按每个 POI 最多 ${p.per_poi || '不限'} 张 × ${p.variants} 版计划 <b>${fmt(pv.planned)}</b> 条，已标 <b>${fmt(pv.done)}</b>，还剩 <b>${fmt(pv.left)}</b>；
+            本次 <b>${fmt(p.limit ? Math.min(p.limit, pv.left) : pv.left)}</b> 条</div></div>`}
+        <//>
+      </div>
+      <div className="row2 fill">
+        <${Card} title="处理记录" sub=${st ? `本次任务最近 ${fmt(st.total_items)} 条 · 点一行看提示词和模型返回` : ''} bodyClass="flush"
+          extra=${st && st.history && st.history.length > 1 && html`<${Select} size="small" value=${job && job.id} style=${{ width: 220 }} onChange=${setJobId}
+            optionList=${st.history.map((x) => ({ value: x.id, label: `#${x.id} · ${(x.started || x.created || '').slice(5, 16)}` }))} />`}>
+          <div className="fill" ref=${box}>${h > 0 && html`<${Table} size="small" columns=${cols} dataSource=${(st && st.items) || []} rowKey="n" pagination=${false}
+            scroll=${{ y: h - 41 }} empty=${html`<${Empty} description="本次还没有处理记录；已标注的数据在「标注结果」里" />`} onRow=${(r) => ({ onClick: () => setCur(r.n), style: { cursor: 'pointer' } })} />`}</div>
+        <//>
+        <${Card} title="日志" className="fill" bodyClass="flush">
+          <div style=${{ flex: 1, minHeight: 0, padding: '0 16px 14px', display: 'flex' }}><${LogBox} lines=${job && job.log} style=${{ flex: 1 }} /></div>
+        <//>
+      </div>
+      <${LbRunSheet} jobId=${job && job.id} n=${cur} onClose=${() => setCur(0)} />
+    </div>`;
+  }
+
+  function LabelPage({ query, cities }) {
+    const task = 'img';
+    const view = query.view === 'run' ? 'run' : 'list';
+    const f = Object.fromEntries(LB_KEYS.map((k) => [k, query[k] || '']));
+    const fkey = qs(f);
+    const setQ = (patch) => go('label', { ...f, ...patch, view: view === 'run' ? 'run' : '' });
+    const setK = (k) => (v) => setQ({ [k]: v || '' });
+    const [kw, setKw] = useState(f.scenic);
+    const [sidKw, setSidKw] = useState(f.sid);
+    const [cur, setCur] = useState(-1);
+    useEffect(() => { setKw(query.scenic || ''); setSidKw(query.sid || ''); setCur(-1); }, [fkey]); // eslint-disable-line
+    const [meta] = usePoll(() => api('/api/label/params'), 0);
+    const [sum, refreshSum] = usePoll(() => api('/api/label/summary'), 0);
+    const list = useInfinite('/api/label/list', f, 50);
+    const row = cur >= 0 ? list.items[cur] : null;
+    const filtered = LB_KEYS.some((k) => f[k]);
+    const go2 = (i) => {
+      if (i < 0) return;
+      if (i < list.items.length) setCur(i);
+      else if (list.hasMore) { list.loadMore(); Toast.info('正在加载下一页，稍后再按一次'); }
+    };
+    const clear = (scope) => Modal.confirm({
+      title: scope === 'review' ? '清理需复核的标注？' : '清理全部 AI 标注数据？',
+      content: `从四张表里删掉${scope === 'review' ? '需复核的' : '全部'}标注（${sum ? fmt(scope === 'review' ? sum.review : sum.total) : '?'} 条），下次开始标注会重新标这些图。`, okText: '删除', cancelText: '取消',
+      onOk: async () => { try { const r = await post('/api/label/clear', { scope }); Toast.success(`已删除 ${fmt(r.deleted)} 条`); list.reload(); refreshSum(); } catch (e) { Toast.error(e.message); } },
+    });
+    const cols = [
+      { title: '图片', dataIndex: 'image_url', width: 84, render: (v) => html`<img className="lb-thumb" src=${v} referrerpolicy="no-referrer" loading="lazy" alt="" />` },
+      { title: '来源景区', dataIndex: 'scenic_name', width: 190, render: (v, r) => html`<div className="cell-2"><div className="t ell">${v || '—'}</div>
+        <div className="d ell">${[shortCity(r.city), r.poi_name !== v ? r.poi_name : ''].filter(Boolean).join(' · ')}</div></div>` },
+      { title: '标注结果', dataIndex: 'label_result', width: 190, render: (v, r) => html`<div className="cell-2"><div className="ell">${lbResultTag(r)} ${r.label_result_type === 'match' ? v : ''}</div>
+        <div className="d">${r.label_result_type === 'match' ? lbConsist(r.is_consistent) : r.precheck_status !== '通过' ? r.precheck_status : r.boundary_type}</div></div>` },
+      { title: '3 个候选', dataIndex: 'candidates', width: 260, render: (v) => html`<div className="lb-cc">${v.map((c) => html`<div key=${c.no} className="ell sm">
+        <span className=${'d-' + (LB_DEC[c.decision] || 'grey')}>${c.decision === '选中' ? '✓' : c.decision === '排除' ? '✕' : '·'}</span> ${c.no}. ${c.name}${c.role === '来源' ? html` <span className="muted">(来源)</span>` : ''}</div>`)}</div>` },
+      { title: '推理描述', dataIndex: 'reasoning_text', render: (v, r) => html`<div className="cell-2"><div className="lb-2l sm" title=${v}>${v || '—'}</div>
+        ${r.needs_review && r.flags.length ? html`<div className="d ell" style=${{ color: '#9a5b00' }} title=${r.flags.join('；')}>${r.flags.join('；')}</div>` : ''}</div>` },
+      { title: '质检', dataIndex: 'needs_review', width: 74, render: (v, r) => tdReview(r) },
+      { title: '标注时间', dataIndex: 'labeled_at', width: 100, render: tdTime },
+    ];
+    const s = sum || {};
+    return html`<div className="page">
+      <${Card} title="AI 标注" style=${{ flex: 'none' }}
+        help="按《文旅标注核心任务与 AI 模型标注用例》和《标注规则 T1-T4》，让大模型代替标注员打标签，输出带推理链的训练（微调）数据。结果分四张表存 MySQL（任务结果 / 候选 / 图特征 / 推理链），这里按 label_task_id 拼起来看；导出的完整结构、微调样本也是从这四张表拼出来的。"
+        sub=${s.total != null ? `共 ${fmt(s.total)} 条 · 可出微调样本 ${fmt(s.sft_n)} 条` : ''}
+        extra=${html`<span className="toolbar">
+          <${RadioGroup} type="button" value=${view} onChange=${(e) => go('label', e.target.value === 'run' ? { view: 'run' } : f)}>
+            <${Radio} value="list">标注结果<//><${Radio} value="run">运行标注${meta && meta.running ? html` <span className="run-dot" title="运行中"></span>` : ''}<//>
+          <//>
+        </span>`}>
+        <div className="td-bar">
+          <${RadioGroup} type="button" value=${task}>
+            ${LB_TASKS.map(([k, n, on]) => html`<${Tooltip} key=${k} content=${on ? n : '待接入：按同样的四表结构（任务结果 + 明细 + 推理链）接入'}><${Radio} value=${k} disabled=${!on}>${n}<//><//>`)}
+          <//>
+          ${s.total != null && html`<span className="lb-sum">
+            <span>选中 <b>${fmt(s.match_n)}</b>${s.consistent_rate != null ? html`<em>与来源一致 ${s.consistent_rate}%</em>` : ''}</span>
+            <span>无法判断 <b>${fmt(s.unsure_n)}</b>${s.unsure_rate != null ? html`<em className=${s.unsure_hint ? 'lb-bad' : ''} title=${s.unsure_hint || '规则：一般占 3%~8%'}>${s.unsure_rate}%</em>` : ''}</span>
+            <span>错配 <b>${fmt(s.mismatch_n)}</b></span><span>无效 <b>${fmt(s.invalid_n)}</b></span>
+            <span>需复核 <b className="lb-warn">${fmt(s.review)}</b></span>
+            ${s.unsure_hint ? html`<span className="lb-bad sm">${s.unsure_hint}</span>` : ''}
+          </span>`}
+        </div>
+      <//>
+      ${view === 'run' ? html`<${LbRun} meta=${meta} cities=${cities} onDone=${() => { list.reload(); refreshSum(); }} />` : html`
+      <${Card} title="景点图像识别 · 标注结果" className="fill" bodyClass="flush"
+        sub=${list.total != null ? `${filtered ? '符合条件' : '共'} ${fmt(list.total)} 条 · 新标的在前 · 点一行看图片、候选、图特征、推理链和四张表` : ''}
+        extra=${html`<span className="toolbar">
+          <${Button} icon=${html`<${Ic.IconRefresh} />`} onClick=${() => { list.reload(); refreshSum(); }}>刷新<//>
+          <${Dropdown} trigger="click" position="bottomRight" render=${html`<${Dropdown.Menu}>
+              <${Dropdown.Item} onClick=${() => clear('review')}>清理需复核的<//><${Dropdown.Item} type="danger" onClick=${() => clear('all')}>清理全部<//><//>`}>
+            <${Button} type="danger" theme="light" icon=${html`<${Ic.IconDelete} />`}>清理<//>
+          <//>
+          <${LbExportMenu} f=${f} formats=${meta && meta.formats} theme="solid" disabled=${!list.total}
+            label=${`导出${filtered ? '筛选结果' : '全部'}${list.total != null ? ` ${fmt(list.total)} 条` : ''}`} />
+        </span>`}>
+        <div className="td-bar" style=${{ padding: '0 18px 10px' }}>
+          <${CitySelect} value=${f.city} onChange=${setK('city')} cities=${cities} style=${{ width: 120 }} />
+          <${Input} value=${kw} onChange=${setKw} onEnterPress=${() => setK('scenic')(kw.trim())} onClear=${() => setK('scenic')('')} showClear
+            placeholder="景区ID 或名称，逗号分隔，回车" prefix=${html`<${Ic.IconSearch} />`} style=${{ width: 220 }} />
+          <${Select} value=${f.result} onChange=${setK('result')} style=${{ width: 120 }}
+            optionList=${[{ value: '', label: '全部结果' }, ...Object.entries(LB_RESULT).map(([k, [t]]) => ({ value: k, label: t }))]} />
+          <${Select} value=${f.consistent} onChange=${setK('consistent')} style=${{ width: 130 }}
+            optionList=${[{ value: '', label: '一致性不限' }, { value: 'yes', label: '与来源一致' }, { value: 'no', label: '与来源不一致' }]} />
+          <${Select} value=${f.review} onChange=${setK('review')} style=${{ width: 110 }}
+            optionList=${[{ value: '', label: '全部质检' }, { value: 'ok', label: '质检通过' }, { value: 'review', label: '需复核' }]} />
+          <${DatePicker} value=${parseYmd(f.gen_date)} onChange=${(d) => setK('gen_date')(d ? ymd(d) : '')} placeholder="标注日期" style=${{ width: 140 }} density="compact" />
+          <${Input} value=${sidKw} onChange=${setSidKw} onEnterPress=${() => setK('sid')(sidKw.trim())} onClear=${() => setK('sid')('')} showClear placeholder="label_task_id，回车" style=${{ width: 190 }} />
+          ${filtered && html`<a className="sm" onClick=${() => go('label')}>清空筛选</a>`}
+        </div>
+        <${InfiniteTable} list=${list} columns=${cols} rowKey="id" unit="条"
+          onRowClick=${(r) => setCur(list.items.indexOf(r))} rowClassName=${(r) => (row && r.id === row.id ? 'td-cur' : '')}
+          emptyText=${filtered ? '没有符合条件的数据，换个筛选条件试试' : '还没有 AI 标注数据：切到「运行标注」开始'} />
+      <//>
+      <${LbItemSheet} row=${row} onClose=${() => setCur(-1)} pos=${row ? { i: cur, n: list.items.length, total: list.total, more: list.hasMore } : null}
+        onPrev=${() => go2(cur - 1)} onNext=${() => go2(cur + 1)} />`}
+    </div>`;
+  }
+
   // ------------------------------------------------------------ 顶栏 / 侧栏
   const PAGES = {
     overview: ['总览', '审核与图片采集进度'],
@@ -1734,11 +2054,12 @@
     jobs: ['任务中心', '任务按提交顺序逐个执行；遇到登录 / 验证会停在「需要人工」'],
     cs: ['训练数据', '智能客服对话、讲解内容评价、个性化讲解：基于真实数据用大模型生成，可追溯'],
     td: ['数据查看', '已生成的训练数据（MySQL）：筛选、看完整内容、导出；刷新 / 重启都还在'],
+    label: ['AI 标注', '大模型按标注规则打标签：候选、图特征、推理链，四张表存 MySQL，可导出微调样本'],
     settings: ['设置', 'AI 判断、核对、图片采集的开关和参数'],
   };
   const NAV = [
     ['overview', '总览', Ic.IconHome], ['review', '核对', Ic.IconCheckboxTick], ['images', '图片采集', Ic.IconCamera],
-    ['data', '数据预览', Ic.IconGridView], ['gallery', '图片预览', Ic.IconGallery], ['cs', '训练数据', Ic.IconComment], ['td', '数据查看', Ic.IconArticle], ['jobs', '任务中心', Ic.IconList],
+    ['data', '数据预览', Ic.IconGridView], ['gallery', '图片预览', Ic.IconGallery], ['cs', '训练数据', Ic.IconComment], ['td', '数据查看', Ic.IconArticle], ['label', 'AI 标注', Ic.IconScan], ['jobs', '任务中心', Ic.IconList],
   ];
 
   /** 左侧深色图标栏：导航 + 搜索 / 提醒 / 核对人（不再单独占一行顶栏，页面用满高度） */
@@ -1812,6 +2133,7 @@
     else if (route === 'jobs') page = html`<${JobsPage} ...${props} />`;
     else if (route === 'cs') page = html`<${CsPage} ...${props} />`;
     else if (route === 'td') page = html`<${TdPage} ...${props} />`;
+    else if (route === 'label') page = html`<${LabelPage} ...${props} />`;
     else if (route === 'settings') page = html`<${SettingsPage} refreshHealth=${refreshHealth} />`;
     useEffect(() => { document.title = `${PAGES[route][0]} · 景区 POI 数据工作台`; }, [route]);
     return html`<div className="frame">
